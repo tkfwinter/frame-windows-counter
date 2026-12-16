@@ -6,6 +6,9 @@
 using namespace geode::prelude;
 
 namespace fw {
+	// In GD 2.2091 the progress counter was measured to grow by 2 per physics step.
+	inline constexpr int kProgressPerStep = 2;
+
 	inline int clickCount = 0;
 	inline int lastClickStep = -1;
 	inline int currentStep = 0;
@@ -16,10 +19,12 @@ class $modify(FWBaseGameLayer, GJBaseGameLayer) {
 	void handleButton(bool down, int button, bool isPlayer1) {
 		GJBaseGameLayer::handleButton(down, button, isPlayer1);
 
-		int step = m_gameState.m_currentProgress;
+		int raw = m_gameState.m_currentProgress;
+		int step = raw / fw::kProgressPerStep;
 		log::info(
-			"FW input: {} button={} p1={} step={}",
-			down ? "down" : "up", button, isPlayer1, step
+			"FW input: {} button={} p1={} raw={} step={}{}",
+			down ? "down" : "up", button, isPlayer1, raw, step,
+			(raw % fw::kProgressPerStep != 0) ? " ODD" : ""
 		);
 		if (down) {
 			fw::clickCount++;
@@ -55,7 +60,7 @@ class $modify(FWPlayLayer, PlayLayer) {
 	void postUpdate(float dt) {
 		PlayLayer::postUpdate(dt);
 
-		int step = m_gameState.m_currentProgress;
+		int step = m_gameState.m_currentProgress / fw::kProgressPerStep;
 		if (step >= m_fields->lastStep) {
 			m_fields->stepAcc += step - m_fields->lastStep;
 		}

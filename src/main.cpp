@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cmath>
+#include <unordered_map>
 #include <vector>
 
 using namespace geode::prelude;
@@ -24,14 +25,23 @@ namespace fw {
 		bool player1;
 	};
 
+	struct CheckpointSnap {
+		size_t macroSize;
+		int raw;
+		std::array<bool, 8> held1;
+		std::array<bool, 8> held2;
+	};
+
 	inline Mode mode = Mode::Off;
 	inline std::vector<Event> macro;
 	inline size_t replayIndex = 0;
 	inline bool injecting = false;
+	inline int depth = 0;
 	inline float macroTps = 0.f;
 
 	inline std::array<bool, 8> held1{};
 	inline std::array<bool, 8> held2{};
+	inline std::unordered_map<void*, CheckpointSnap> checkpoints;
 
 	inline int clickCount = 0;
 	inline int lastClickStep = -1;
@@ -53,6 +63,32 @@ namespace fw {
 		clickCount = 0;
 		lastClickStep = -1;
 		if (mode == Mode::Record) macro.clear();
+	}
+
+	// Called after the game respawned the player at a practice checkpoint.
+	inline bool restoreCheckpoint(void* cp, int rawNow) {
+		auto it = checkpoints.find(cp);
+		if (it == checkpoints.end()) {
+			log::warn("FW checkpoint: not found in table, falling back to full reset");
+			return false;
+		}
+		auto const& s = it->second;
+		if (rawNow != s.raw) {
+			log::warn(
+				"FW WARNING: progress not restored by checkpoint (checkpoint raw={}, now raw={})",
+				s.raw, rawNow
+			);
+		}
+		replayIndex = 0;
+		if (mode == Mode::Record) {
+			if (macro.size() > s.macroSize) {
+				macro.erase(macro.begin() + s.macroSize, macro.end());
+			}
+			held1 = s.held1;
+			held2 = s.held2;
+		}
+		log::info("FW checkpoint restored: raw={} macroEvents={}", rawNow, macro.size());
+		return true;
 	}
 
 	inline void recordInput(int raw, int button, bool down, bool p1) {
@@ -91,16 +127,18 @@ class $modify(FWBaseGameLayer, GJBaseGameLayer) {
 		// while replaying, ignore real touches
 		if (fw::mode == fw::Mode::Replay && !fw::injecting) return;
 
-		GJBaseGameLayer::handleButton(down, button, isPlayer1);
-
 		int raw = m_gameState.m_currentProgress;
 		int step = raw / fw::kProgressPerStep;
+		fw::depth++;
 		log::info(
-			"FW input: {} button={} p1={} raw={} step={}{}{}",
-			down ? "down" : "up", button, isPlayer1, raw, step,
+			"FW input: {} button={} p1={} raw={} step={} depth={}{}{}",
+			down ? "down" : "up", button, isPlayer1, raw, step, fw::depth,
 			(raw % fw::kProgressPerStep != 0) ? " ODD" : "",
 			fw::injecting ? " (replay)" : ""
 		);
+
+		GJBaseGameLayer::handleButton(down, button, isPlayer1);
+		fw::depth--;
 
 		if (down) {
 			fw::clickCount++;
@@ -132,13 +170,31 @@ class $modify(FWPlayLayer, PlayLayer) {
 		this->addChild(label, 100);
 		m_fields->label = label;
 
+		fw::checkpoints.clear();
 		fw::resetAttempt();
+	}
+
+	CheckpointObject* createCheckpoint() {
+		auto cp = PlayLayer::createCheckpoint();
+		if (cp) {
+			int raw = m_gameState.m_currentProgress;
+			fw::checkpoints[cp] = { fw::macro.size(), raw, fw::held1, fw::held2 };
+			log::info("FW checkpoint created: raw={} macroEvents={}", raw, fw::macro.size());
+		}
+		return cp;
 	}
 
 	void resetLevel() {
 		PlayLayer::resetLevel();
-		m_fields->lastStep = 0;
-		fw::resetAttempt();
+		m_fields->lastStep = m_gameState.m_currentProgress / fw::kProgressPerStep;
+
+		bool restored = false;
+		if (m_isPracticeMode && m_checkpointArray && m_checkpointArray->count() > 0) {
+			if (auto cp = this->getLastCheckpoint()) {
+				restored = fw::restoreCheckpoint(cp, m_gameState.m_currentProgress);
+			}
+		}
+		if (!restored) fw::resetAttempt();
 	}
 
 	void postUpdate(float dt) {
@@ -206,7 +262,7 @@ class $modify(FWPauseLayer, PauseLayer) {
 
 	void onRecord(CCObject*) {
 		fw::mode = fw::Mode::Record;
-		fw::announce("Record mode. Press Restart to start recording a new attempt.");
+		fw::announce("Record mode. Press Restart to start recording a new attempt. Practice mode is supported.");
 	}
 
 	void onReplay(CCObject*) {
@@ -215,7 +271,7 @@ class $modify(FWPauseLayer, PauseLayer) {
 			return;
 		}
 		fw::mode = fw::Mode::Replay;
-		fw::announce("Replay mode. Press Restart to play the macro.");
+		fw::announce("Replay mode. Turn practice mode off and press Restart to play the macro.");
 	}
 
 	void onOff(CCObject*) {

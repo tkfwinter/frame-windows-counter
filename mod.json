@@ -1,0 +1,14 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"android": "2.2091"
+	},
+	"id": "tkfwinter.frame-windows",
+	"name": "Frame Windows",
+	"version": "v1.0.0",
+	"developer": "tkfwinter",
+	"description": "Finds frame windows for each click of a macro.",
+	"dependencies": {
+		"geode.node-ids": ">=v1.23.3"
+	}
+}

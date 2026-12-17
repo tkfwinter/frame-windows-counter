@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cmath>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -35,9 +36,12 @@ namespace fw {
 	inline Mode mode = Mode::Off;
 	inline std::vector<Event> macro;
 	inline size_t replayIndex = 0;
+	inline int injectedDowns = 0;
 	inline bool injecting = false;
+	inline bool deathReported = false;
 	inline int depth = 0;
 	inline float macroTps = 0.f;
+	inline std::string resultText;
 
 	inline std::array<bool, 8> held1{};
 	inline std::array<bool, 8> held2{};
@@ -56,13 +60,46 @@ namespace fw {
 		}
 	}
 
+	inline int totalDowns() {
+		int n = 0;
+		for (auto const& e : macro) if (e.down) n++;
+		return n;
+	}
+
 	inline void resetAttempt() {
 		replayIndex = 0;
+		injectedDowns = 0;
+		deathReported = false;
 		held1.fill(false);
 		held2.fill(false);
 		clickCount = 0;
 		lastClickStep = -1;
 		if (mode == Mode::Record) macro.clear();
+	}
+
+	inline void reportDeath(int rawNow) {
+		if (mode != Mode::Replay || deathReported) return;
+		deathReported = true;
+		int step = rawNow / kProgressPerStep;
+		std::string prev = replayIndex > 0
+			? fmt::format("{}", macro[replayIndex - 1].raw / kProgressPerStep) : "-";
+		std::string next = replayIndex < macro.size()
+			? fmt::format("{}", macro[replayIndex].raw / kProgressPerStep) : "end of macro";
+		resultText = fmt::format(
+			"DIED at step {} after click {}/{} (last input step {}, next {})",
+			step, injectedDowns, totalDowns(), prev, next
+		);
+		log::info("FW replay result: {}", resultText);
+	}
+
+	inline void reportComplete(int rawNow) {
+		if (mode != Mode::Replay || deathReported) return;
+		deathReported = true;
+		resultText = fmt::format(
+			"COMPLETED at step {} (clicks {}/{})",
+			rawNow / kProgressPerStep, injectedDowns, totalDowns()
+		);
+		log::info("FW replay result: {}", resultText);
 	}
 
 	// Called after the game respawned the player at a practice checkpoint.
@@ -80,6 +117,7 @@ namespace fw {
 			);
 		}
 		replayIndex = 0;
+		deathReported = false;
 		if (mode == Mode::Record) {
 			if (macro.size() > s.macroSize) {
 				macro.erase(macro.begin() + s.macroSize, macro.end());
@@ -94,7 +132,7 @@ namespace fw {
 	inline void recordInput(int raw, int button, bool down, bool p1) {
 		if (button < 0 || button >= 8) return;
 		auto& held = p1 ? held1 : held2;
-		// skip stray releases (e.g. the one at attempt start)
+		// skip stray releases (e.g. the one at attempt start or at respawn)
 		if (!down && !held[button]) return;
 		held[button] = down;
 		macro.push_back({ raw, button, down, p1 });
@@ -115,6 +153,7 @@ class $modify(FWBaseGameLayer, GJBaseGameLayer) {
 				fw::macro[fw::replayIndex].raw <= progress + fw::kReplayLead
 			) {
 				auto const e = fw::macro[fw::replayIndex++];
+				if (e.down) fw::injectedDowns++;
 				fw::injecting = true;
 				this->handleButton(e.down, e.button, e.player1);
 				fw::injecting = false;
@@ -127,18 +166,23 @@ class $modify(FWBaseGameLayer, GJBaseGameLayer) {
 		// while replaying, ignore real touches
 		if (fw::mode == fw::Mode::Replay && !fw::injecting) return;
 
+		bool outer = (fw::depth == 0);
 		int raw = m_gameState.m_currentProgress;
 		int step = raw / fw::kProgressPerStep;
-		fw::depth++;
-		log::info(
-			"FW input: {} button={} p1={} raw={} step={} depth={}{}{}",
-			down ? "down" : "up", button, isPlayer1, raw, step, fw::depth,
-			(raw % fw::kProgressPerStep != 0) ? " ODD" : "",
-			fw::injecting ? " (replay)" : ""
-		);
 
+		fw::depth++;
+		if (outer) {
+			log::info(
+				"FW input: {} button={} p1={} raw={} step={}{}{}",
+				down ? "down" : "up", button, isPlayer1, raw, step,
+				(raw % fw::kProgressPerStep != 0) ? " ODD" : "",
+				fw::injecting ? " (replay)" : ""
+			);
+		}
 		GJBaseGameLayer::handleButton(down, button, isPlayer1);
 		fw::depth--;
+
+		if (!outer) return;
 
 		if (down) {
 			fw::clickCount++;
@@ -153,6 +197,7 @@ class $modify(FWBaseGameLayer, GJBaseGameLayer) {
 class $modify(FWPlayLayer, PlayLayer) {
 	struct Fields {
 		CCLabelBMFont* label = nullptr;
+		CCLabelBMFont* resultLabel = nullptr;
 		int lastStep = 0;
 		int stepAcc = 0;
 		float timeAcc = 0.f;
@@ -162,6 +207,7 @@ class $modify(FWPlayLayer, PlayLayer) {
 		PlayLayer::setupHasCompleted();
 
 		auto winSize = CCDirector::sharedDirector()->getWinSize();
+
 		auto label = CCLabelBMFont::create("Step: 0", "bigFont.fnt");
 		label->setScale(0.35f);
 		label->setAnchorPoint({ 0.f, 1.f });
@@ -169,6 +215,14 @@ class $modify(FWPlayLayer, PlayLayer) {
 		label->setID("step-label"_spr);
 		this->addChild(label, 100);
 		m_fields->label = label;
+
+		auto resultLabel = CCLabelBMFont::create("", "bigFont.fnt");
+		resultLabel->setScale(0.3f);
+		resultLabel->setAnchorPoint({ 0.f, 1.f });
+		resultLabel->setPosition({ 8.f, winSize.height - 22.f });
+		resultLabel->setID("result-label"_spr);
+		this->addChild(resultLabel, 100);
+		m_fields->resultLabel = resultLabel;
 
 		fw::checkpoints.clear();
 		fw::resetAttempt();
@@ -182,6 +236,16 @@ class $modify(FWPlayLayer, PlayLayer) {
 			log::info("FW checkpoint created: raw={} macroEvents={}", raw, fw::macro.size());
 		}
 		return cp;
+	}
+
+	void destroyPlayer(PlayerObject* player, GameObject* object) {
+		fw::reportDeath(m_gameState.m_currentProgress);
+		PlayLayer::destroyPlayer(player, object);
+	}
+
+	void levelComplete() {
+		fw::reportComplete(m_gameState.m_currentProgress);
+		PlayLayer::levelComplete();
 	}
 
 	void resetLevel() {
@@ -222,6 +286,9 @@ class $modify(FWPlayLayer, PlayLayer) {
 				).c_str()
 			);
 		}
+		if (m_fields->resultLabel) {
+			m_fields->resultLabel->setString(fw::resultText.c_str());
+		}
 	}
 };
 
@@ -250,18 +317,20 @@ class $modify(FWPauseLayer, PauseLayer) {
 
 	void onInfo(CCObject*) {
 		auto text = fmt::format(
-			"Mode: {}\nStep: {}\nTPS: {:.0f}\nClicks this attempt: {}\nMacro events: {}\nMacro TPS: {:.0f}{}",
+			"Mode: {}\nStep: {}\nTPS: {:.0f}\nClicks this attempt: {}\nMacro events: {}\nMacro TPS: {:.0f}{}\nLast replay: {}",
 			fw::modeName(), fw::currentStep, fw::measuredTps, fw::clickCount,
 			fw::macro.size(), fw::macroTps,
 			(fw::mode == fw::Mode::Replay && fw::macroTps > 0.f &&
 				std::fabs(fw::macroTps - fw::measuredTps) > 1.5f)
-				? "\nWARNING: TPS differs from macro!" : ""
+				? "\nWARNING: TPS differs from macro!" : "",
+			fw::resultText.empty() ? "none yet" : fw::resultText
 		);
 		fw::announce(text.c_str());
 	}
 
 	void onRecord(CCObject*) {
 		fw::mode = fw::Mode::Record;
+		fw::resultText.clear();
 		fw::announce("Record mode. Press Restart to start recording a new attempt. Practice mode is supported.");
 	}
 
@@ -271,6 +340,7 @@ class $modify(FWPauseLayer, PauseLayer) {
 			return;
 		}
 		fw::mode = fw::Mode::Replay;
+		fw::resultText.clear();
 		fw::announce("Replay mode. Turn practice mode off and press Restart to play the macro.");
 	}
 

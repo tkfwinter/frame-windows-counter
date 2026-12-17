@@ -41,6 +41,8 @@ namespace fw {
 	inline int injectedDowns = 0;
 	inline bool injecting = false;
 	inline bool deathReported = false;
+	// true only if the current attempt was started while in Replay mode
+	inline bool replayActive = false;
 	inline int depth = 0;
 	inline float macroTps = 0.f;
 	inline std::string resultText;
@@ -72,6 +74,7 @@ namespace fw {
 		replayIndex = 0;
 		injectedDowns = 0;
 		deathReported = false;
+		replayActive = (mode == Mode::Replay);
 		held1.fill(false);
 		held2.fill(false);
 		clickCount = 0;
@@ -80,7 +83,7 @@ namespace fw {
 	}
 
 	inline void reportDeath(int rawNow, char const* source) {
-		if (mode != Mode::Replay) return;
+		if (mode != Mode::Replay || !replayActive) return;
 		if (deathReported) return;
 		if (rawNow <= kMinDeathRaw) {
 			log::info("FW death ignored (spurious, raw={}, source={})", rawNow, source);
@@ -100,7 +103,7 @@ namespace fw {
 	}
 
 	inline void reportComplete(int rawNow) {
-		if (mode != Mode::Replay || deathReported) return;
+		if (mode != Mode::Replay || !replayActive || deathReported) return;
 		deathReported = true;
 		resultText = fmt::format(
 			"COMPLETED at step {} (clicks {}/{})",
@@ -124,6 +127,7 @@ namespace fw {
 			);
 		}
 		deathReported = false;
+		replayActive = (mode == Mode::Replay);
 		if (mode == Mode::Record) {
 			replayIndex = 0;
 			if (macro.size() > s.macroSize) {
@@ -260,12 +264,19 @@ class $modify(FWPlayLayer, PlayLayer) {
 
 	void destroyPlayer(PlayerObject* player, GameObject* object) {
 		int raw = m_gameState.m_currentProgress;
-		log::info(
-			"FW destroyPlayer: raw={} mode={} replayIndex={} downs={} reported={}",
-			raw, fw::modeName(), fw::replayIndex, fw::injectedDowns, fw::deathReported
-		);
-		fw::reportDeath(raw, "destroyPlayer");
+		bool wasDead = player && player->m_isDead;
 		PlayLayer::destroyPlayer(player, object);
+		bool nowDead = player && player->m_isDead;
+
+		// the game also calls destroyPlayer without killing the player,
+		// so only a real change of the "dead" flag counts as a death
+		if (!wasDead && nowDead) {
+			log::info(
+				"FW death: raw={} mode={} replayIndex={} downs={}",
+				raw, fw::modeName(), fw::replayIndex, fw::injectedDowns
+			);
+			fw::reportDeath(raw, "destroyPlayer");
+		}
 	}
 
 	void levelComplete() {

@@ -43,6 +43,8 @@ namespace fw {
 	inline bool deathReported = false;
 	// true only if the current attempt was started while in Replay mode
 	inline bool replayActive = false;
+	// after "Take over": release buttons that the replay was still holding
+	inline bool pendingRelease = false;
 	inline int depth = 0;
 	inline float macroTps = 0.f;
 	inline std::string resultText;
@@ -70,11 +72,18 @@ namespace fw {
 		return n;
 	}
 
+	inline bool anyHeld() {
+		for (bool b : held1) if (b) return true;
+		for (bool b : held2) if (b) return true;
+		return false;
+	}
+
 	inline void resetAttempt() {
 		replayIndex = 0;
 		injectedDowns = 0;
 		deathReported = false;
 		replayActive = (mode == Mode::Replay);
+		pendingRelease = false;
 		held1.fill(false);
 		held2.fill(false);
 		clickCount = 0;
@@ -128,13 +137,14 @@ namespace fw {
 		}
 		deathReported = false;
 		replayActive = (mode == Mode::Replay);
+		pendingRelease = false;
+		held1 = s.held1;
+		held2 = s.held2;
 		if (mode == Mode::Record) {
 			replayIndex = 0;
 			if (macro.size() > s.macroSize) {
 				macro.erase(macro.begin() + s.macroSize, macro.end());
 			}
-			held1 = s.held1;
-			held2 = s.held2;
 		} else if (mode == Mode::Replay) {
 			// continue the macro from the checkpoint position
 			replayIndex = 0;
@@ -170,17 +180,36 @@ namespace fw {
 
 class $modify(FWBaseGameLayer, GJBaseGameLayer) {
 	void processCommands(float dt, bool a, bool b) {
-		if (fw::mode == fw::Mode::Replay && PlayLayer::get()) {
+		if (PlayLayer::get()) {
 			int progress = m_gameState.m_currentProgress;
-			while (
-				fw::replayIndex < fw::macro.size() &&
-				fw::macro[fw::replayIndex].raw <= progress + fw::kReplayLead
-			) {
-				auto const e = fw::macro[fw::replayIndex++];
-				if (e.down) fw::injectedDowns++;
-				fw::injecting = true;
-				this->handleButton(e.down, e.button, e.player1);
-				fw::injecting = false;
+
+			if (fw::mode == fw::Mode::Replay) {
+				while (
+					fw::replayIndex < fw::macro.size() &&
+					fw::macro[fw::replayIndex].raw <= progress + fw::kReplayLead
+				) {
+					auto const e = fw::macro[fw::replayIndex++];
+					if (e.down) fw::injectedDowns++;
+					if (e.button >= 0 && e.button < 8) {
+						(e.player1 ? fw::held1 : fw::held2)[e.button] = e.down;
+					}
+					fw::injecting = true;
+					this->handleButton(e.down, e.button, e.player1);
+					fw::injecting = false;
+				}
+			} else if (fw::mode == fw::Mode::Record && fw::pendingRelease) {
+				fw::pendingRelease = false;
+				for (int p = 0; p < 2; p++) {
+					for (int btn = 0; btn < 8; btn++) {
+						bool isP1 = (p == 0);
+						bool isHeld = isP1 ? fw::held1[btn] : fw::held2[btn];
+						if (!isHeld) continue;
+						fw::injecting = true;
+						this->handleButton(false, btn, isP1);
+						fw::injecting = false;
+						fw::recordInput(progress, btn, false, isP1);
+					}
+				}
 			}
 		}
 		GJBaseGameLayer::processCommands(dt, a, b);
@@ -256,8 +285,10 @@ class $modify(FWPlayLayer, PlayLayer) {
 		auto cp = PlayLayer::createCheckpoint();
 		if (cp) {
 			int raw = m_gameState.m_currentProgress;
-			fw::checkpoints[cp] = { fw::macro.size(), raw, fw::held1, fw::held2 };
-			log::info("FW checkpoint created: raw={} macroEvents={}", raw, fw::macro.size());
+			// during a replay the "macro position" is the number of events already played
+			size_t macroSize = (fw::mode == fw::Mode::Replay) ? fw::replayIndex : fw::macro.size();
+			fw::checkpoints[cp] = { macroSize, raw, fw::held1, fw::held2 };
+			log::info("FW checkpoint created: raw={} macroPos={}", raw, macroSize);
 		}
 		return cp;
 	}
@@ -356,7 +387,8 @@ class $modify(FWPauseLayer, PauseLayer) {
 		menu->addChild(this->makeButton("Frame Windows", menu_selector(FWPauseLayer::onInfo), 0.f));
 		menu->addChild(this->makeButton("Record", menu_selector(FWPauseLayer::onRecord), 24.f));
 		menu->addChild(this->makeButton("Replay", menu_selector(FWPauseLayer::onReplay), 48.f));
-		menu->addChild(this->makeButton("Off", menu_selector(FWPauseLayer::onOff), 72.f));
+		menu->addChild(this->makeButton("Take over", menu_selector(FWPauseLayer::onTakeOver), 72.f));
+		menu->addChild(this->makeButton("Off", menu_selector(FWPauseLayer::onOff), 96.f));
 		this->addChild(menu);
 	}
 
@@ -376,7 +408,10 @@ class $modify(FWPauseLayer, PauseLayer) {
 	void onRecord(CCObject*) {
 		fw::mode = fw::Mode::Record;
 		fw::resultText.clear();
-		fw::announce("Record mode. Press Restart to start recording a new attempt. Practice mode is supported.");
+		fw::announce(
+			"Record mode. Press Restart to start a NEW recording. "
+			"Use practice mode with checkpoints: a restart without a checkpoint clears the macro."
+		);
 	}
 
 	void onReplay(CCObject*) {
@@ -386,7 +421,30 @@ class $modify(FWPauseLayer, PauseLayer) {
 		}
 		fw::mode = fw::Mode::Replay;
 		fw::resultText.clear();
-		fw::announce("Replay mode. Turn practice mode off and press Restart to play the macro.");
+		fw::announce(
+			"Replay mode. Press Restart to play the macro. "
+			"In practice mode you can place checkpoints during playback and use Take over."
+		);
+	}
+
+	void onTakeOver(CCObject*) {
+		if (fw::mode != fw::Mode::Replay || !fw::replayActive) {
+			fw::announce("Take over works only during a replay.");
+			return;
+		}
+		if (fw::replayIndex < fw::macro.size()) {
+			fw::macro.erase(fw::macro.begin() + fw::replayIndex, fw::macro.end());
+		}
+		fw::mode = fw::Mode::Record;
+		fw::replayActive = false;
+		fw::deathReported = false;
+		fw::pendingRelease = fw::anyHeld();
+		fw::resultText.clear();
+		auto text = fmt::format(
+			"Recording continues from step {}. Close the menu and play.",
+			fw::currentStep
+		);
+		fw::announce(text.c_str());
 	}
 
 	void onOff(CCObject*) {

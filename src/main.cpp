@@ -16,6 +16,8 @@ namespace fw {
 	inline constexpr int kProgressPerStep = 2;
 	// Tuning knob: inject recorded inputs this many raw units earlier/later.
 	inline constexpr int kReplayLead = 0;
+	// Deaths at or below this raw progress are treated as spurious (attempt start).
+	inline constexpr int kMinDeathRaw = 10;
 
 	enum class Mode { Off, Record, Replay };
 
@@ -77,8 +79,13 @@ namespace fw {
 		if (mode == Mode::Record) macro.clear();
 	}
 
-	inline void reportDeath(int rawNow) {
-		if (mode != Mode::Replay || deathReported) return;
+	inline void reportDeath(int rawNow, char const* source) {
+		if (mode != Mode::Replay) return;
+		if (deathReported) return;
+		if (rawNow <= kMinDeathRaw) {
+			log::info("FW death ignored (spurious, raw={}, source={})", rawNow, source);
+			return;
+		}
 		deathReported = true;
 		int step = rawNow / kProgressPerStep;
 		std::string prev = replayIndex > 0
@@ -89,7 +96,7 @@ namespace fw {
 			"DIED at step {} after click {}/{} (last input step {}, next {})",
 			step, injectedDowns, totalDowns(), prev, next
 		);
-		log::info("FW replay result: {}", resultText);
+		log::info("FW replay result [{}]: {}", source, resultText);
 	}
 
 	inline void reportComplete(int rawNow) {
@@ -116,16 +123,29 @@ namespace fw {
 				s.raw, rawNow
 			);
 		}
-		replayIndex = 0;
 		deathReported = false;
 		if (mode == Mode::Record) {
+			replayIndex = 0;
 			if (macro.size() > s.macroSize) {
 				macro.erase(macro.begin() + s.macroSize, macro.end());
 			}
 			held1 = s.held1;
 			held2 = s.held2;
+		} else if (mode == Mode::Replay) {
+			// continue the macro from the checkpoint position
+			replayIndex = 0;
+			injectedDowns = 0;
+			while (replayIndex < macro.size() && macro[replayIndex].raw <= rawNow) {
+				if (macro[replayIndex].down) injectedDowns++;
+				replayIndex++;
+			}
+		} else {
+			replayIndex = 0;
 		}
-		log::info("FW checkpoint restored: raw={} macroEvents={}", rawNow, macro.size());
+		log::info(
+			"FW checkpoint restored: raw={} macroEvents={} replayIndex={}",
+			rawNow, macro.size(), replayIndex
+		);
 		return true;
 	}
 
@@ -239,7 +259,12 @@ class $modify(FWPlayLayer, PlayLayer) {
 	}
 
 	void destroyPlayer(PlayerObject* player, GameObject* object) {
-		fw::reportDeath(m_gameState.m_currentProgress);
+		int raw = m_gameState.m_currentProgress;
+		log::info(
+			"FW destroyPlayer: raw={} mode={} replayIndex={} downs={} reported={}",
+			raw, fw::modeName(), fw::replayIndex, fw::injectedDowns, fw::deathReported
+		);
+		fw::reportDeath(raw, "destroyPlayer");
 		PlayLayer::destroyPlayer(player, object);
 	}
 
@@ -249,6 +274,15 @@ class $modify(FWPlayLayer, PlayLayer) {
 	}
 
 	void resetLevel() {
+		int rawBefore = m_gameState.m_currentProgress;
+		bool dead = m_player1 && m_player1->m_isDead;
+		log::info(
+			"FW resetLevel: raw={} dead={} mode={} replayIndex={} downs={} reported={} practice={}",
+			rawBefore, dead, fw::modeName(), fw::replayIndex, fw::injectedDowns,
+			fw::deathReported, m_isPracticeMode
+		);
+		if (dead) fw::reportDeath(rawBefore, "resetLevel");
+
 		PlayLayer::resetLevel();
 		m_fields->lastStep = m_gameState.m_currentProgress / fw::kProgressPerStep;
 

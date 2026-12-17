@@ -2,9 +2,11 @@
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/utils/file.hpp>
 
 #include <array>
 #include <cmath>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -175,6 +177,59 @@ namespace fw {
 
 	inline void announce(char const* text) {
 		FLAlertLayer::create("Frame Windows", text, "OK")->show();
+	}
+
+	// ---- saving / loading (single slot: macro.txt in the mod save folder) ----
+
+	inline std::string serializeMacro() {
+		std::string out = fmt::format("FWMACRO 1\ntps {}\n", static_cast<int>(std::lround(macroTps)));
+		for (auto const& e : macro) {
+			out += fmt::format("{} {} {} {}\n", e.raw, e.button, e.down ? 1 : 0, e.player1 ? 1 : 0);
+		}
+		return out;
+	}
+
+	inline bool parseMacro(std::string const& text, std::vector<Event>& out, float& tps) {
+		std::istringstream in(text);
+		std::string tag;
+		int version = 0;
+		if (!(in >> tag >> version) || tag != "FWMACRO" || version != 1) return false;
+		std::string key;
+		float t = 0.f;
+		if (!(in >> key >> t) || key != "tps") return false;
+		int raw, button, down, p1;
+		while (in >> raw >> button >> down >> p1) {
+			out.push_back({ raw, button, down != 0, p1 != 0 });
+		}
+		tps = t;
+		return !out.empty();
+	}
+
+	inline std::string saveMacro() {
+		if (macro.empty()) return "Nothing to save: the macro is empty.";
+		auto dir = Mod::get()->getSaveDir();
+		(void)utils::file::createDirectoryAll(dir);
+		auto res = utils::file::writeStringSafe(dir / "macro.txt", serializeMacro());
+		if (res.isErr()) return fmt::format("Save failed: {}", res.unwrapErr());
+		return fmt::format("Saved {} events (TPS {:.0f}).", macro.size(), macroTps);
+	}
+
+	inline std::string loadMacro() {
+		auto res = utils::file::readString(Mod::get()->getSaveDir() / "macro.txt");
+		if (res.isErr()) return fmt::format("Load failed: {}", res.unwrapErr());
+		std::vector<Event> events;
+		float tps = 0.f;
+		if (!parseMacro(res.unwrap(), events, tps)) {
+			return "Load failed: the file is not a valid macro.";
+		}
+		macro = std::move(events);
+		macroTps = tps;
+		replayIndex = 0;
+		resultText.clear();
+		return fmt::format(
+			"Loaded {} events (TPS {:.0f}). Choose Replay and press Restart.",
+			macro.size(), macroTps
+		);
 	}
 }
 
@@ -389,6 +444,8 @@ class $modify(FWPauseLayer, PauseLayer) {
 		menu->addChild(this->makeButton("Replay", menu_selector(FWPauseLayer::onReplay), 48.f));
 		menu->addChild(this->makeButton("Take over", menu_selector(FWPauseLayer::onTakeOver), 72.f));
 		menu->addChild(this->makeButton("Off", menu_selector(FWPauseLayer::onOff), 96.f));
+		menu->addChild(this->makeButton("Save", menu_selector(FWPauseLayer::onSave), 120.f));
+		menu->addChild(this->makeButton("Load", menu_selector(FWPauseLayer::onLoad), 144.f));
 		this->addChild(menu);
 	}
 
@@ -444,6 +501,18 @@ class $modify(FWPauseLayer, PauseLayer) {
 			"Recording continues from step {}. Close the menu and play.",
 			fw::currentStep
 		);
+		fw::announce(text.c_str());
+	}
+
+	void onSave(CCObject*) {
+		auto text = fw::saveMacro();
+		log::info("FW save: {}", text);
+		fw::announce(text.c_str());
+	}
+
+	void onLoad(CCObject*) {
+		auto text = fw::loadMacro();
+		log::info("FW load: {}", text);
 		fw::announce(text.c_str());
 	}
 

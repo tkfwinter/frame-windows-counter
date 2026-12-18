@@ -655,4 +655,122 @@ class $modify(FWPauseLayer, PauseLayer) {
 
 		auto menu = CCMenu::create();
 		menu->setID("frame-windows-menu"_spr);
-		menu->se
+		menu->setPosition({ 60.f, 25.f });
+
+		menu->addChild(this->makeButton("Frame Windows", menu_selector(FWPauseLayer::onInfo), 0.f));
+		menu->addChild(this->makeButton("Record", menu_selector(FWPauseLayer::onRecord), 24.f));
+		menu->addChild(this->makeButton("Replay", menu_selector(FWPauseLayer::onReplay), 48.f));
+		menu->addChild(this->makeButton("Take over", menu_selector(FWPauseLayer::onTakeOver), 72.f));
+		menu->addChild(this->makeButton("Off", menu_selector(FWPauseLayer::onOff), 96.f));
+		menu->addChild(this->makeButton("Save", menu_selector(FWPauseLayer::onSave), 120.f));
+		menu->addChild(this->makeButton("Load", menu_selector(FWPauseLayer::onLoad), 144.f));
+		menu->addChild(this->makeButton("Sweep", menu_selector(FWPauseLayer::onSweep), 168.f));
+		this->addChild(menu);
+	}
+
+	void onInfo(CCObject*) {
+		auto text = fmt::format(
+			"Mode: {}\nStep: {}\nTPS: {:.0f}\nClicks this attempt: {}\nMacro events: {}\nMacro TPS: {:.0f}{}\nLast replay: {}",
+			fw::modeName(), fw::currentStep, fw::measuredTps, fw::clickCount,
+			fw::macro.size(), fw::macroTps,
+			(fw::mode == fw::Mode::Replay && fw::macroTps > 0.f &&
+				std::fabs(fw::macroTps - fw::measuredTps) > 1.5f)
+				? "\nWARNING: TPS differs from macro!" : "",
+			fw::resultText.empty() ? "none yet" : fw::resultText
+		);
+		fw::announce(text.c_str());
+	}
+
+	void onRecord(CCObject*) {
+		if (fw::sweep.active) { fw::announce("A sweep is running. Press Sweep to stop it first."); return; }
+		fw::mode = fw::Mode::Record;
+		fw::resultText.clear();
+		fw::announce(
+			"Record mode. Press Restart to start a NEW recording. "
+			"Use practice mode with checkpoints: a restart without a checkpoint clears the macro."
+		);
+	}
+
+	void onReplay(CCObject*) {
+		if (fw::sweep.active) { fw::announce("A sweep is running. Press Sweep to stop it first."); return; }
+		if (fw::macro.empty()) {
+			fw::announce("No macro recorded yet.");
+			return;
+		}
+		fw::mode = fw::Mode::Replay;
+		fw::resultText.clear();
+		fw::announce(
+			"Replay mode. Press Restart to play the macro. "
+			"In practice mode you can place checkpoints during playback and use Take over."
+		);
+	}
+
+	void onTakeOver(CCObject*) {
+		if (fw::mode != fw::Mode::Replay || !fw::replayActive || fw::sweep.active) {
+			fw::announce("Take over works only during a normal replay.");
+			return;
+		}
+		if (fw::replayIndex < fw::macro.size()) {
+			fw::macro.erase(fw::macro.begin() + fw::replayIndex, fw::macro.end());
+		}
+		fw::mode = fw::Mode::Record;
+		fw::replayActive = false;
+		fw::deathReported = false;
+		fw::pendingRelease = fw::anyHeld();
+		fw::resultText.clear();
+		auto text = fmt::format(
+			"Recording continues from step {}. Close the menu and play.",
+			fw::currentStep
+		);
+		fw::announce(text.c_str());
+	}
+
+	void onSave(CCObject*) {
+		auto text = fw::saveMacro();
+		log::info("FW save: {}", text);
+		fw::announce(text.c_str());
+	}
+
+	void onLoad(CCObject*) {
+		if (fw::sweep.active) { fw::announce("A sweep is running. Press Sweep to stop it first."); return; }
+		auto text = fw::loadMacro();
+		log::info("FW load: {}", text);
+		fw::announce(text.c_str());
+	}
+
+	void onSweep(CCObject*) {
+		if (fw::sweep.active) {
+			fw::stopSweep();
+			fw::resultText = "Sweep stopped.";
+			fw::announce("Sweep stopped. The original macro was restored.");
+			return;
+		}
+		if (fw::macro.empty()) {
+			fw::announce("No macro. Record or Load one first.");
+			return;
+		}
+		auto pl = PlayLayer::get();
+		if (pl && pl->m_isPracticeMode) {
+			fw::announce("Turn practice mode off first.");
+			return;
+		}
+		// start from the next input of a running replay, otherwise from the first one
+		size_t first = 0;
+		if (fw::mode == fw::Mode::Replay && fw::replayActive) {
+			first = std::min(fw::replayIndex, fw::macro.size() - 1);
+		}
+		int tests = fw::startSweep(first);
+		auto text = fmt::format(
+			"Sweep armed: inputs #{}.., {} tests. Close the menu and press Restart. "
+			"Press Sweep again to stop.",
+			first, tests
+		);
+		fw::announce(text.c_str());
+	}
+
+	void onOff(CCObject*) {
+		if (fw::sweep.active) { fw::announce("A sweep is running. Press Sweep to stop it first."); return; }
+		fw::mode = fw::Mode::Off;
+		fw::announce("Mode off.");
+	}
+};

@@ -4,8 +4,11 @@
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/utils/file.hpp>
 
+#include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
+#include <map>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -20,6 +23,11 @@ namespace fw {
 	inline constexpr int kReplayLead = 0;
 	// Deaths at or below this raw progress are treated as spurious (attempt start).
 	inline constexpr int kMinDeathRaw = 10;
+
+	// ---- sweep settings ----
+	inline constexpr int kSweepEvents = 3;     // how many inputs to test per sweep
+	inline constexpr int kSweepRange = 4;      // test shifts from -range to +range (in steps)
+	inline constexpr int kSurviveClicks = 3;   // must survive this many following clicks
 
 	enum class Mode { Off, Record, Replay };
 
@@ -37,6 +45,17 @@ namespace fw {
 		std::array<bool, 8> held2;
 	};
 
+	struct Sweep {
+		bool active = false;
+		bool awaiting = false;
+		std::vector<std::pair<size_t, int>> tests;
+		size_t current = 0;
+		std::vector<Event> base;
+		int targetEnd = 0;
+		// event index -> list of (shift, status): 0 = died, 1 = survived, 2 = skipped
+		std::map<size_t, std::vector<std::pair<int, int>>> results;
+	};
+
 	inline Mode mode = Mode::Off;
 	inline std::vector<Event> macro;
 	inline size_t replayIndex = 0;
@@ -50,6 +69,7 @@ namespace fw {
 	inline int depth = 0;
 	inline float macroTps = 0.f;
 	inline std::string resultText;
+	inline Sweep sweep;
 
 	inline std::array<bool, 8> held1{};
 	inline std::array<bool, 8> held2{};
@@ -101,6 +121,7 @@ namespace fw {
 			return;
 		}
 		deathReported = true;
+		if (sweep.active) return; // sweep shows its own progress text
 		int step = rawNow / kProgressPerStep;
 		std::string prev = replayIndex > 0
 			? fmt::format("{}", macro[replayIndex - 1].raw / kProgressPerStep) : "-";
@@ -116,6 +137,7 @@ namespace fw {
 	inline void reportComplete(int rawNow) {
 		if (mode != Mode::Replay || !replayActive || deathReported) return;
 		deathReported = true;
+		if (sweep.active) return;
 		resultText = fmt::format(
 			"COMPLETED at step {} (clicks {}/{})",
 			rawNow / kProgressPerStep, injectedDowns, totalDowns()
@@ -231,6 +253,156 @@ namespace fw {
 			macro.size(), macroTps
 		);
 	}
+
+	// ---- sweep: test shifted copies of the macro ----
+
+	inline int startSweep(size_t firstEvent) {
+		sweep = Sweep{};
+		sweep.base = macro;
+		size_t last = std::min(macro.size(), firstEvent + static_cast<size_t>(kSweepEvents));
+		for (size_t i = firstEvent; i < last; i++) {
+			for (int s = -kSweepRange; s <= kSweepRange; s++) {
+				sweep.tests.push_back({ i, s });
+			}
+		}
+		sweep.active = !sweep.tests.empty();
+		if (sweep.active) mode = Mode::Replay;
+		return static_cast<int>(sweep.tests.size());
+	}
+
+	inline void sweepFinishTest(bool ok) {
+		if (!sweep.active || !sweep.awaiting) return;
+		auto [idx, shift] = sweep.tests[sweep.current];
+		sweep.results[idx].push_back({ shift, ok ? 1 : 0 });
+		log::info("FW sweep: event #{} shift {:+d} -> {}", idx, shift, ok ? "OK" : "FAIL");
+		sweep.awaiting = false;
+		sweep.current++;
+	}
+
+	// Sets up the next test (a shifted copy of the macro). Returns false when all tests are done.
+	inline bool sweepPrepareNext() {
+		while (sweep.current < sweep.tests.size()) {
+			auto [idx, shift] = sweep.tests[sweep.current];
+			int prevRaw = idx > 0 ? sweep.base[idx - 1].raw : -1;
+			int nextRaw = (idx + 1 < sweep.base.size()) ? sweep.base[idx + 1].raw : INT_MAX;
+			int newRaw = sweep.base[idx].raw + shift * kProgressPerStep;
+
+			// a shifted input must stay strictly between its neighbours
+			if (newRaw <= prevRaw || newRaw >= nextRaw || newRaw < 0) {
+				sweep.results[idx].push_back({ shift, 2 });
+				sweep.current++;
+				continue;
+			}
+
+			macro = sweep.base;
+			macro[idx].raw = newRaw;
+
+			// success = alive when the K-th following press is reached (or end of macro)
+			int target = sweep.base.back().raw;
+			int downs = 0;
+			for (size_t j = idx + 1; j < sweep.base.size(); j++) {
+				if (sweep.base[j].down && ++downs == kSurviveClicks) {
+					target = sweep.base[j].raw;
+					break;
+				}
+			}
+			sweep.targetEnd = std::max(target, newRaw + kProgressPerStep);
+			sweep.awaiting = true;
+
+			resetAttempt();
+			resultText = fmt::format(
+				"SWEEP {}/{}: input #{} shift {:+d}",
+				sweep.current + 1, sweep.tests.size(), idx, shift
+			);
+			return true;
+		}
+		return false;
+	}
+
+	inline std::string rangesText(std::vector<int> const& v) {
+		if (v.empty()) return "none";
+		std::string out;
+		size_t i = 0;
+		while (i < v.size()) {
+			size_t j = i;
+			while (j + 1 < v.size() && v[j + 1] == v[j] + 1) j++;
+			if (!out.empty()) out += ", ";
+			out += (i == j) ? fmt::format("{:+d}", v[i]) : fmt::format("{:+d}..{:+d}", v[i], v[j]);
+			i = j + 1;
+		}
+		return out;
+	}
+
+	inline std::string buildSweepReport() {
+		double tps = macroTps > 0.f ? macroTps : 240.0;
+		std::string out = fmt::format(
+			"Sweep: TPS {:.0f}, survive {} clicks, shifts +-{} steps\n",
+			tps, kSurviveClicks, kSweepRange
+		);
+		for (auto const& [idx, list] : sweep.results) {
+			auto const& ev = sweep.base[idx];
+			std::map<int, int> status;
+			std::vector<int> ok;
+			for (auto const& [s, st] : list) {
+				status[s] = st;
+				if (st == 1) ok.push_back(s);
+			}
+			std::sort(ok.begin(), ok.end());
+
+			std::string head = fmt::format(
+				"#{} {} @step {}: ", idx, ev.down ? "down" : "up", ev.raw / kProgressPerStep
+			);
+			if (!(status.count(0) && status[0] == 1)) {
+				out += head + "BASE FAIL (recorded timing dies here)\n";
+				continue;
+			}
+
+			// continuous run of working shifts around the recorded timing
+			int lo = 0, hi = 0;
+			while (status.count(lo - 1) && status[lo - 1] == 1) lo--;
+			while (status.count(hi + 1) && status[hi + 1] == 1) hi++;
+			int n = hi - lo + 1;
+			bool atLimit = (lo == -kSweepRange || hi == kSweepRange);
+			bool blocked =
+				(status.count(lo - 1) && status[lo - 1] == 2) ||
+				(status.count(hi + 1) && status[hi + 1] == 2);
+
+			out += head + fmt::format(
+				"{}{} steps ({:+d}..{:+d}) = {:.2f} f@240 = {:.0f} fps FP",
+				atLimit ? ">=" : "", n, lo, hi, n * 240.0 / tps, tps / n
+			);
+			if (blocked) out += " [limited by neighbor input]";
+			if (static_cast<int>(ok.size()) != n) {
+				out += fmt::format(" [all working shifts: {}]", rangesText(ok));
+			}
+			out += "\n";
+		}
+		return out;
+	}
+
+	// Restore the original macro and leave sweep mode.
+	inline void stopSweep() {
+		if (!sweep.base.empty()) macro = sweep.base;
+		sweep.active = false;
+		sweep.awaiting = false;
+		mode = Mode::Off;
+	}
+
+	inline void finishSweep() {
+		auto report = buildSweepReport();
+		stopSweep();
+
+		std::istringstream lines(report);
+		std::string line;
+		while (std::getline(lines, line)) log::info("FW sweep result: {}", line);
+
+		auto dir = Mod::get()->getSaveDir();
+		(void)utils::file::createDirectoryAll(dir);
+		(void)utils::file::writeStringSafe(dir / "sweep.txt", report);
+
+		resultText = "Sweep finished. Report saved to sweep.txt";
+		announce(report.c_str());
+	}
 }
 
 class $modify(FWBaseGameLayer, GJBaseGameLayer) {
@@ -279,7 +451,8 @@ class $modify(FWBaseGameLayer, GJBaseGameLayer) {
 		int step = raw / fw::kProgressPerStep;
 
 		fw::depth++;
-		if (outer) {
+		// no per-input logging during a sweep (hundreds of runs)
+		if (outer && !fw::sweep.active) {
 			log::info(
 				"FW input: {} button={} p1={} raw={} step={}{}{}",
 				down ? "down" : "up", button, isPlayer1, raw, step,
@@ -343,7 +516,9 @@ class $modify(FWPlayLayer, PlayLayer) {
 			// during a replay the "macro position" is the number of events already played
 			size_t macroSize = (fw::mode == fw::Mode::Replay) ? fw::replayIndex : fw::macro.size();
 			fw::checkpoints[cp] = { macroSize, raw, fw::held1, fw::held2 };
-			log::info("FW checkpoint created: raw={} macroPos={}", raw, macroSize);
+			if (!fw::sweep.active) {
+				log::info("FW checkpoint created: raw={} macroPos={}", raw, macroSize);
+			}
 		}
 		return cp;
 	}
@@ -357,17 +532,27 @@ class $modify(FWPlayLayer, PlayLayer) {
 		// the game also calls destroyPlayer without killing the player,
 		// so only a real change of the "dead" flag counts as a death
 		if (!wasDead && nowDead) {
-			log::info(
-				"FW death: raw={} mode={} replayIndex={} downs={}",
-				raw, fw::modeName(), fw::replayIndex, fw::injectedDowns
-			);
+			if (!fw::sweep.active) {
+				log::info(
+					"FW death: raw={} mode={} replayIndex={} downs={}",
+					raw, fw::modeName(), fw::replayIndex, fw::injectedDowns
+				);
+			}
 			fw::reportDeath(raw, "destroyPlayer");
+			// dying after the target point still counts as surviving
+			if (fw::sweep.active && fw::sweep.awaiting) {
+				fw::sweepFinishTest(raw >= fw::sweep.targetEnd);
+			}
 		}
 	}
 
 	void levelComplete() {
 		int raw = m_gameState.m_currentProgress;
 		fw::reportComplete(raw);
+
+		if (fw::sweep.active && fw::sweep.awaiting) {
+			fw::sweepFinishTest(true);
+		}
 
 		// finishing the level ends a recording: keep the macro and save it
 		if (fw::mode == fw::Mode::Record) {
@@ -386,11 +571,13 @@ class $modify(FWPlayLayer, PlayLayer) {
 	void resetLevel() {
 		int rawBefore = m_gameState.m_currentProgress;
 		bool dead = m_player1 && m_player1->m_isDead;
-		log::info(
-			"FW resetLevel: raw={} dead={} mode={} replayIndex={} downs={} reported={} practice={}",
-			rawBefore, dead, fw::modeName(), fw::replayIndex, fw::injectedDowns,
-			fw::deathReported, m_isPracticeMode
-		);
+		if (!fw::sweep.active) {
+			log::info(
+				"FW resetLevel: raw={} dead={} mode={} replayIndex={} downs={} reported={} practice={}",
+				rawBefore, dead, fw::modeName(), fw::replayIndex, fw::injectedDowns,
+				fw::deathReported, m_isPracticeMode
+			);
+		}
 		if (dead) fw::reportDeath(rawBefore, "resetLevel");
 
 		PlayLayer::resetLevel();
@@ -403,6 +590,15 @@ class $modify(FWPlayLayer, PlayLayer) {
 			}
 		}
 		if (!restored) fw::resetAttempt();
+
+		if (fw::sweep.active) {
+			if (m_isPracticeMode) {
+				fw::stopSweep();
+				fw::announce("Sweep cancelled: turn practice mode off.");
+			} else if (!fw::sweepPrepareNext()) {
+				fw::finishSweep();
+			}
+		}
 	}
 
 	void postUpdate(float dt) {
@@ -433,6 +629,15 @@ class $modify(FWPlayLayer, PlayLayer) {
 		if (m_fields->resultLabel) {
 			m_fields->resultLabel->setString(fw::resultText.c_str());
 		}
+
+		// sweep: the test is passed once the target point is reached alive
+		if (fw::sweep.active && fw::sweep.awaiting && fw::replayActive) {
+			bool dead = m_player1 && m_player1->m_isDead;
+			if (!dead && m_gameState.m_currentProgress >= fw::sweep.targetEnd) {
+				fw::sweepFinishTest(true);
+				this->resetLevel();
+			}
+		}
 	}
 };
 
@@ -450,87 +655,4 @@ class $modify(FWPauseLayer, PauseLayer) {
 
 		auto menu = CCMenu::create();
 		menu->setID("frame-windows-menu"_spr);
-		menu->setPosition({ 60.f, 25.f });
-
-		menu->addChild(this->makeButton("Frame Windows", menu_selector(FWPauseLayer::onInfo), 0.f));
-		menu->addChild(this->makeButton("Record", menu_selector(FWPauseLayer::onRecord), 24.f));
-		menu->addChild(this->makeButton("Replay", menu_selector(FWPauseLayer::onReplay), 48.f));
-		menu->addChild(this->makeButton("Take over", menu_selector(FWPauseLayer::onTakeOver), 72.f));
-		menu->addChild(this->makeButton("Off", menu_selector(FWPauseLayer::onOff), 96.f));
-		menu->addChild(this->makeButton("Save", menu_selector(FWPauseLayer::onSave), 120.f));
-		menu->addChild(this->makeButton("Load", menu_selector(FWPauseLayer::onLoad), 144.f));
-		this->addChild(menu);
-	}
-
-	void onInfo(CCObject*) {
-		auto text = fmt::format(
-			"Mode: {}\nStep: {}\nTPS: {:.0f}\nClicks this attempt: {}\nMacro events: {}\nMacro TPS: {:.0f}{}\nLast replay: {}",
-			fw::modeName(), fw::currentStep, fw::measuredTps, fw::clickCount,
-			fw::macro.size(), fw::macroTps,
-			(fw::mode == fw::Mode::Replay && fw::macroTps > 0.f &&
-				std::fabs(fw::macroTps - fw::measuredTps) > 1.5f)
-				? "\nWARNING: TPS differs from macro!" : "",
-			fw::resultText.empty() ? "none yet" : fw::resultText
-		);
-		fw::announce(text.c_str());
-	}
-
-	void onRecord(CCObject*) {
-		fw::mode = fw::Mode::Record;
-		fw::resultText.clear();
-		fw::announce(
-			"Record mode. Press Restart to start a NEW recording. "
-			"Use practice mode with checkpoints: a restart without a checkpoint clears the macro."
-		);
-	}
-
-	void onReplay(CCObject*) {
-		if (fw::macro.empty()) {
-			fw::announce("No macro recorded yet.");
-			return;
-		}
-		fw::mode = fw::Mode::Replay;
-		fw::resultText.clear();
-		fw::announce(
-			"Replay mode. Press Restart to play the macro. "
-			"In practice mode you can place checkpoints during playback and use Take over."
-		);
-	}
-
-	void onTakeOver(CCObject*) {
-		if (fw::mode != fw::Mode::Replay || !fw::replayActive) {
-			fw::announce("Take over works only during a replay.");
-			return;
-		}
-		if (fw::replayIndex < fw::macro.size()) {
-			fw::macro.erase(fw::macro.begin() + fw::replayIndex, fw::macro.end());
-		}
-		fw::mode = fw::Mode::Record;
-		fw::replayActive = false;
-		fw::deathReported = false;
-		fw::pendingRelease = fw::anyHeld();
-		fw::resultText.clear();
-		auto text = fmt::format(
-			"Recording continues from step {}. Close the menu and play.",
-			fw::currentStep
-		);
-		fw::announce(text.c_str());
-	}
-
-	void onSave(CCObject*) {
-		auto text = fw::saveMacro();
-		log::info("FW save: {}", text);
-		fw::announce(text.c_str());
-	}
-
-	void onLoad(CCObject*) {
-		auto text = fw::loadMacro();
-		log::info("FW load: {}", text);
-		fw::announce(text.c_str());
-	}
-
-	void onOff(CCObject*) {
-		fw::mode = fw::Mode::Off;
-		fw::announce("Mode off.");
-	}
-};
+		menu->se

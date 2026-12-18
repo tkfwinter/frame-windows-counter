@@ -366,7 +366,20 @@ class $modify(FWPlayLayer, PlayLayer) {
 	}
 
 	void levelComplete() {
-		fw::reportComplete(m_gameState.m_currentProgress);
+		int raw = m_gameState.m_currentProgress;
+		fw::reportComplete(raw);
+
+		// finishing the level ends a recording: keep the macro and save it
+		if (fw::mode == fw::Mode::Record) {
+			fw::mode = fw::Mode::Off;
+			auto saved = fw::saveMacro();
+			fw::resultText = fmt::format(
+				"Recording finished at step {} ({} events). {}",
+				raw / fw::kProgressPerStep, fw::macro.size(), saved
+			);
+			log::info("FW record finished: {}", fw::resultText);
+		}
+
 		PlayLayer::levelComplete();
 	}
 
